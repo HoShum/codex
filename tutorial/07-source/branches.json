@@ -1,0 +1,798 @@
+[
+  {
+    "title": "消息已经投递，为何界面仍在等？",
+    "explain": [
+      "把一次提交拆成两次等待。想象你在前台拿到一个取件码，窗口把申请转给仓库，仓库稍后才告诉你有货还是缺货。取件码让人能找到这次提交。一次性通道则约束这次回信只有一个接收者。若同时提交两条内容相同的消息，靠比对文字来分发结果，哪怕一条晚回了半秒，也可能把另一条的状态显示错。",
+      "沿着 `reply_tx` 找到它被放进操作的地方，再沿 `reply_rx` 找到留在本函数的另一半。先读最末的 `await?`。只有通过这一层，代码才会等待回信。接收通道自身可能关闭，回信内容也可能是业务上的失败。`unwrap_or` 处理的是前一种情况，不能把所有故障都翻译成内部执行者消失。排查无响应时分别记录提交开始、提交等待结束和收到路由判定的时刻，才能知道时间花在哪里。"
+    ],
+    "cases": [
+      [
+        "正常接收",
+        [1496, "提交 S1", "给本次请求编号，后面用它找对应提交。"],
+        [1497, "通道已建", "发送端随任务走，接收端留给发起者。"],
+        [1517, "第一处等待结束", "提交过程返回成功，仍没有模型答复。"],
+        [
+          1518,
+          "收到路由判定",
+          "这封回信告诉调用者输入被怎样接纳。后续事件另行送达。"
+        ]
+      ],
+      [
+        "发送端提前丢弃",
+        [1497, "创建一次性通道", "本次实验假设投递本身成功。"],
+        [1508, "发送端已移交", "处理者拿到了回信能力，却在发送前退出。"],
+        [1517, "进入第二处等待", "第一处成功不会替第二处作担保。"],
+        [
+          1518,
+          "InternalAgentDied",
+          "接收失败触发默认错误。这条错误本身无法证明外部动作是否发生。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/core/src/session/mod.rs",
+    "start": 1510,
+    "code": "            trace,\n            turn_extension_init,\n            parent_turn_id: None,\n            root_turn_id: None,\n            residency_guard: None,\n            message_delivery: None,\n        }))\n        .await?;\n        reply_rx.await.unwrap_or(Err(CodexErr::InternalAgentDied))"
+  },
+  {
+    "title": "屏幕有最后一条消息，这次工作就有答案吗？",
+    "explain": [
+      "先给返回值画三个格子。第一格是 Rust 的 `Result`，代表操作是否沿错误通道退出。第二格是 `Option`，代表正常返回时有没有这次可处理的输出。最后才是输出里面的字段。读嵌套类型时，从外往内消去一层就记下一条保证。否则很容易把 `Ok(None)` 当成空字符串，再把它喂给 UI 当作助手答复。",
+      "看下方的 `has_final_answer`。同一段文字可以先到达界面，随后这次处理被邮箱里的新任务抢占。若仅检查回答字段，旧任务的收尾可能掩盖更新后的要求。因此计算要同时看抢占位和回答存在性，计算结果再交给 `work` 做状态转换。不要把布尔值直接画成退出箭头。这里还没有处理回复以后可能到达的输入或停止钩子。"
+    ],
+    "cases": [
+      [
+        "回答未被抢占",
+        [830, "捕获快照", "把这次要用的上下文固定下来。"],
+        [843, "Ok(Some(...))", "通过两层检查，成功解出输出与通知。"],
+        [
+          848,
+          "has_final_answer = true",
+          "假定存在最终消息，并且没有邮箱抢占。"
+        ],
+        [849, "交给工作状态机", "由接收响应的逻辑决定下一状态。"]
+      ],
+      [
+        "旧回答遭抢占",
+        [830, "捕获同一份输入", "先让模型看到旧要求，再模拟新事项到达。"],
+        [843, "拿到完整输出", "返回值有内容，甚至保留着旧的最终消息。"],
+        [
+          848,
+          "has_final_answer = false",
+          "抢占标志为真，即使存在回答也不满足合取条件。"
+        ],
+        [849, "传入 false", "下一步要区分已有文字与当前任务可采用的结论。"]
+      ]
+    ],
+    "path": "codex-rs/core/src/session/turn.rs",
+    "start": 844,
+    "code": "            else {\n                return Ok(None);\n            };\n            let has_final_answer =\n                !output.mailbox_preempted && output.last_agent_message.final_answer.is_some();\n            let next = work.accept_response(has_final_answer)?;"
+  },
+  {
+    "title": "两条记录都叫 C1，为什么配不成对？",
+    "explain": [
+      "调试历史缺口时，先试着在纸上写一张以编号为键的表。放入一条普通函数调用 C1 和一条自定义工具输出 C1。若表只有一列字符串，它会宣布配对成功。现在把键改成两列，第一列写协议约定的输出类别，第二列才写编号。前者要找的是普通函数输出，后者属于自定义工具，两列没有同时相等。",
+      "`PairKey` 正是在类型层面表达这个区别。值得注意的是，本地 shell 在带有调用编号的分支里也会使用函数输出。按名字做一一映射同样会出错。检查恢复记录时，确认缺的是哪一种配对，再看未完成调用的补位和孤立输出清理。合成的终止结果能让下一次请求有合法形状，却不能告诉你那个进程最后有没有写过文件。"
+    ],
+    "cases": [
+      [
+        "本地 shell + 函数输出",
+        [
+          1445,
+          "取得可改写的记录",
+          "存在共享引用时，写时复制避免直接改动另一份快照。"
+        ],
+        [33, "本地命令携带 C1", "命令看起来不是普通函数。先别按工具名字猜键。"],
+        [
+          36,
+          "Function(C1)",
+          "它要求普通函数类型的输出。实验放入同类同号的回执。"
+        ],
+        [1451, "匹配得到保留", "这对记录有完整证据，随后还要检查媒体支持。"]
+      ],
+      [
+        "函数 + 自定义输出",
+        [32, "普通函数调用 C1", "本次假设它属于需要普通配对的调用。"],
+        [36, "期待 Function(C1)", "给出的却是 Custom(C1)，仅字符串相同。"],
+        [
+          1448,
+          "没有找到对应结果",
+          "按缺失回执处理，不能把另一种输出里的成功当作本次成功。"
+        ],
+        [
+          1451,
+          "清理孤立输出",
+          "假定没有另一条自定义调用，关闭调试断言时记录异常并移走输出。启用调试断言时，`error_or_panic` 会先触发 panic。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/core/src/context_manager/normalize.rs",
+    "start": 22,
+    "code": "// Call IDs are scoped to their output kind. Local shell calls use function outputs.\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub(super) enum PairKey<'a> {\n    Function(&'a str),\n    Custom(&'a str),\n    Search(&'a str),\n}\n\nfn call_key(item: &ResponseItem) -> Option<PairKey<'_>> {\n    match item {\n        ResponseItem::FunctionCall { call_id, .. }\n        | ResponseItem::LocalShellCall {\n            call_id: Some(call_id),\n            ..\n        } => Some(PairKey::Function(call_id)),\n        ResponseItem::CustomToolCall { call_id, .. } => Some(PairKey::Custom(call_id)),"
+  },
+  {
+    "title": "读到 open，远端是不是已经收到请求？",
+    "explain": [
+      "把准备请求、开始等待、取得响应流、读完所有输出项分别记成四个时刻。Rust 的异步函数调用一般会先构造可被轮询的工作。这里先给打开响应的工作加跟踪信息，再包上与中断有关的处理。只在创建变量的位置开始计时，会把后面的调度等待也算进去。只在取得流后开始计时，又看不到建立连接的那段延迟。",
+      "用手指盖住 `send.await?` 之后的几行，假设这一步就失败。后面没有可配置的流，不能去寻找丢失的工具回执。再换一个故障点，让连接成功却在第一项完成前断开。此时打开阶段是成功的，问题发生在读取阶段。二者都可能表现为用户等了很久没看到回答，修复方向却不同。第一种先检查请求与传输，第二种还要检查上游已产生的项和本地已经消费的事件。"
+    ],
+    "cases": [
+      [
+        "正常打开",
+        [3384, "准备打开响应", "组装 prompt、模型设置与本次尝试的追踪上下文。"],
+        [3396, "绑定追踪跨度", "这时不能推断远端已经处理了请求。"],
+        [3401, "收到 opened", "异步等待返回成功，但到这里还没有读完整条流。"],
+        [3402, "写入等待策略", "把这次的等待要求带到后面的消费过程。"]
+      ],
+      [
+        "启用边界中断，注册失败",
+        [3384, "同样的请求", "固定模型和 prompt，只改变本地中断注册的结果。"],
+        [3398, "需要注册", "外层异步块先处理这项条件。"],
+        [
+          3399,
+          "错误沿 ? 提前返回",
+          "假设注册返回错误，本段不会继续执行下面的 send.await。不要把它归成模型回答格式错误。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/core/src/session/turn.rs",
+    "start": 3397,
+    "code": "        let send = async {\n            if interrupt_at_boundary {\n                SamplingInterrupt::register(&sess, &turn_context, tool_cancellation).await?;\n            }\n            let mut opened = send.await?;\n            opened.wait_for_output = wait_for_output;\n            Ok(opened)\n        };"
+  },
+  {
+    "title": "路由遇到重名工具，可以换一个试试吗？",
+    "explain": [
+      "假设本地有一个工具，外部服务也提供了相近名称。看完候选名称生成逻辑后，沿 `alternate` 往下读。条件里有三道门，必须有候选、原名未注册、替代项已经注册且受信任。把其中任一条件删掉，都可能让同名工具在配置变化后发生意料外的替换。这里只讨论源代码为特定名称构造了候选的情况，并不支持任意模糊搜索。",
+      "做一次故障定位。模型输出里的工具名、解析后的工具名、注册表中实际处理器的完整名字，分别写在三列。观察最终进入载荷的 `call_id` 是否仍与原请求相同。名字的归一化可以改变查找路径，不能顺便更换回执编号。即使进入了构造成功的分支，参数依旧只是被拷贝过来的内容。想确认某个文件能不能读，还得继续追到具体实现与权限层。"
+    ],
+    "cases": [
+      [
+        "原名已经注册",
+        [327, "有候选替代项", "固定候选已受信任。"],
+        [328, "原名存在", "原名未注册这个条件为假，短路后不执行替换。"],
+        [346, "保留原工具名", "候选再可信也没有覆盖现有工具的优先权。"],
+        [347, "保留 C1", "名称与配对编号各自承担一种职责。"]
+      ],
+      [
+        "原名缺失且候选可信",
+        [328, "原名缺失", "假设已找到适用候选，继续检查它的注册信息。"],
+        [332, "受信任检查通过", "仅仅候选名称相似并不足够。"],
+        [334, "改用候选名", "后续选择相应的注册信息。"],
+        [349, "参数原样进入载荷", "路由成功没有替代参数校验。"]
+      ]
+    ],
+    "path": "codex-rs/core/src/tools/router.rs",
+    "start": 327,
+    "code": "                if let Some(alternate) = alternate\n                    && self.registry.registered_tool(&tool_name).is_none()\n                    && self\n                        .registry\n                        .registered_tool(&alternate)\n                        .is_some_and(|tool| tool.is_trusted)\n                {\n                    tool_name = alternate;\n                }"
+  },
+  {
+    "title": "工具请求已经记下，用户这时说「别改了」会怎样？",
+    "explain": [
+      "用两条时间线看同一个 `call_id`。上面一条是流的时间线，模型已经交回完整调用项，历史里有 C1。下面一条是执行时间线，到此刻处理器可能还没开始。两个时间点之间允许出现新输入。把记录动作放在前面，既能保留模型究竟提议过什么，也给没有获准执行的提议留下返回原因的位置。",
+      "跟踪完整响应后处理、存在抢占标记的特定路径。代码持有活动轮次的锁，检查正在运行的轮次、用户输入与抢占状态，再把判定传给前面创建的闭包。闭包还会检查取消令牌。这样你能区分「没有获得执行机会」和「进程启动后被中断」。前者有一条立即准备好的回执，后者必须继续查运行时。另一条路径直接传入 true，仍受闭包里的取消检查约束。"
+    ],
+    "cases": [
+      [
+        "无追加输入",
+        [380, "记下调用 C1", "请求可见，工具尚未因此执行。"],
+        [407, "准入检查通过", "假设本轮仍在运行、队列空、未被抢占。"],
+        [386, "取消检查通过", "检查的是此刻的取消令牌。"],
+        [387, "创建工具 future", "进入可调度路径，还不能报执行成功。"]
+      ],
+      [
+        "收尾前追加了用户输入",
+        [380, "记下同一条 C1", "这个时刻与正常样例完全一样。"],
+        [407, "发现排队输入", "在本例限定的分支里，传给闭包的是 false。"],
+        [389, "派发前中止", "构造有编号的终止结果，没有调用真实处理器。"],
+        [
+          414,
+          "需要后续处理",
+          "下一步还有新证据和输入需要处理。不要把继续标志当作本次工具已执行。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/core/src/stream_events_utils.rs",
+    "start": 395,
+    "code": "            // Steer acceptance appends input under this lock. A buffered request\n            // loses admission if the user steered while its response was settling.\n            output.tool_future = Some(\n                if ctx.step_context.turn.config.response_process_mode\n                    == codex_config::config_toml::ResponseProcessMode::AfterCompleteResponse\n                    && let Some(preempt) = &ctx.step_context.preempt\n                {\n                    let active = ctx.sess.active_turn.lock().await;\n                    let running = active\n                        .as_ref()\n                        .and_then(|turn| turn.running_for(&ctx.step_context.turn));\n                    dispatch(running.is_some_and(|running| {\n                        !running.pending_input.has_user_input() && !preempt.is_cancelled()\n                    }))\n                } else {\n                    dispatch(true)\n                },\n            );\n\n            output.needs_follow_up = true;"
+  },
+  {
+    "title": "等到锁了，为什么还没有进入处理器？",
+    "explain": [
+      "把同一把锁画在两个调用中间。假设 A 和 B 都可并行，它们能同时持有读锁。把 B 换成需要独占的实现，它就必须等 A 释放读锁。这里的读写字样说的是如何使用并发控制对象，不能据此给工具贴上「只读文件」或「可以写文件」的标签。即使只是查询，处理器也可能因共享状态要求独占。",
+      "现在给等待加一个细节。B 排队前检查正常，A 在工作期间耗尽了共享的会话工作预算。B 拿到锁时，它排队前看到的判断已经过时。源码在这一步重新检查启动条件。如果只记录处理器内部耗时，会完全漏掉这段等待和拒绝。排查慢调用时应分别记请求入队、锁可用、允许启动、处理完成，不能把所有空白都归到远端服务。"
+    ],
+    "cases": [
+      [
+        "允许并行且可启动",
+        [
+          347,
+          "supports_parallel 为真",
+          "假设另一个共享调用仍然活跃，且没有挡在前面的独占等待者。"
+        ],
+        [349, "申请读锁", "两次调用可以共享准入锁。"],
+        [
+          366,
+          "再次检查启动限制",
+          "本次没有得到拒绝原因，可以继续进入后续流程。"
+        ]
+      ],
+      [
+        "等待期间条件改变",
+        [355, "申请独占锁", "先等已有调用退出。"],
+        [363, "等待正常结束", "取得锁本身没有报错。"],
+        [368, "检测到新的限制", "即使锁在手，启动条件也可能不再成立。"],
+        [372, "BeforeDispatch", "工具没有进入处理器，记录的是派发前中止。"]
+      ]
+    ],
+    "path": "codex-rs/core/src/tools/parallel.rs",
+    "start": 360,
+    "code": "                    (guard, admission_started)\n                }\n                .or_cancel_tool(&invocation_cancellation_token)\n                .await?;\n                // A peer may have exhausted the account while this call waited for its slot.\n                if session\n                    .tool_start_denial()\n                    .map_err(|error| FunctionCallError::Fatal(error.to_string()))?\n                    .is_some()\n                {\n                    tracing::Span::current().record(\"aborted\", true);\n                    record_result_ready(&turn.sub_id, &dispatch_tool_name, &dispatch_call_id);\n                    return Err(ToolDispatchError::Aborted(ToolAbort::BeforeDispatch));\n                }"
+  },
+  {
+    "title": "一张允许票会覆盖原来的读取禁区吗？",
+    "explain": [
+      "先列出提案、审批结果、首次执行环境这三项。提案描述想运行什么，审批给出谁基于哪些条件同意，执行环境再决定进程实际能接触什么资源。只要把审批弹窗里的命令和实际权限配置混成一项，测试就很容易写成「点同意，预期命令必然成功」。这会漏掉最值得保护的负例。",
+      "在第二段代码里画出传给选择函数的四个输入。工具申请的权限、原有审批要求、是否存在禁止读取的限制、此前是否已批准，四者分别有自己的来源。用同一个命令换两个目录做纸面演练。即使批准来源相同，环境对目录的限制也可能不同。这个调用点只能证明选择函数收到了什么，无法仅凭函数名推出最终沙箱类型。要回答那一问，下一跳应看函数定义和执行尝试的结果。"
+    ],
+    "cases": [
+      [
+        "策略明确禁止",
+        [196, "命中 Forbidden", "策略已经拒绝这类操作。"],
+        [197, "立即返回拒绝", "不会向下组装审批提案，也没有第一次执行。"]
+      ],
+      [
+        "需审批，得到允许",
+        [203, "生成审批动作", "本例假定能从请求和调用编号构造出合法动作。"],
+        [207, "获得审批决定", "假定审批成功返回。"],
+        [212, "查看禁止读取的限制", "从文件系统策略提取额外条件。"],
+        [
+          214,
+          "选择首次执行环境",
+          "即使输入里有已经获批的标记，还要结合其他参数决定执行边界。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/core/src/tools/orchestrator.rs",
+    "start": 211,
+    "code": "        // 2) First attempt under the selected sandbox.\n        let has_denied_reads = file_system_sandbox_policy\n            .has_denied_read_restrictions_for_convention(environment.executor_path_convention());\n        let sandbox_override = sandbox_override_for_first_attempt(\n            tool.sandbox_permissions(req),\n            &requirement,\n            has_denied_reads,\n            /*already_approved*/ initial_approval_source.is_some(),\n        );"
+  },
+  {
+    "title": "两个工具都完成了，为什么历史只出现一条？",
+    "explain": [
+      "同时画三行，分别表示进程完成的时刻、可按顺序取走的时刻、写入步骤历史结束的时刻。若 B 在 20 毫秒完成，A 在 200 毫秒完成，而它们按 A、B 加入有序队列，那么 100 毫秒时 B 已经做完，但不能据此推断历史里已有 B。等到 A 出来后，即使 B 已经可以取走，记录 A 的过程本身也可能暂时停在异步等待点。",
+      "这次从调用方往回看。合并流先枚举已经收集的完成项，才接着轮询还挂在执行队列里的部分。进入循环后，每个正常返回的封装先经过外部上下文标记逻辑，再走记录路径。`Ok(envelope)` 只说明拿到了可以交回的项，项里完全可能是一条工具失败的说明。把失败回执如实带到下一步，模型才有机会调整方案。"
+    ],
+    "cases": [
+      [
+        "已有 A，B 仍在队列",
+        [4272, "接上两个来源", "假设 A 已进入 completed_tools，B 仍在后半段。"],
+        [3278, "先得到 A", "合并流先枚举已收集结果。"],
+        [3287, "写入 A", "这里也要等待记录工作完成。"],
+        [3278, "再等 B", "是否马上拿到 B，取决于剩余队列的状态。"]
+      ],
+      [
+        "只有一条失败回执",
+        [
+          4272,
+          "已有一条工具拒绝信息",
+          "假定拒绝已被封装为正常返回项，剩余队列为空。"
+        ],
+        [3280, "外层仍然是 Ok", "获得工具返回项与工具达成目标是两个判断。"],
+        [3287, "写入拒绝原因", "下一次模型请求能看到失败证据。"],
+        [3278, "流结束", "无更多项，本次收集结束。"]
+      ]
+    ],
+    "path": "codex-rs/core/src/session/turn.rs",
+    "start": 4272,
+    "code": "        let mut outputs = futures::stream::iter(completed_tools).chain(in_flight);\n        drain_in_flight(\n            &mut outputs,\n            Arc::clone(&sess),\n            &step_context,\n            tool_cancellation,\n        )\n        .await;"
+  },
+  {
+    "title": "一个 false 究竟能省掉哪一步？",
+    "explain": [
+      "在纸上把 `model_needs_follow_up` 先算一次，再参与下一行的逻辑或。假设模型要求继续，但子任务也请求自行停止。第一行会压掉工具后续。若这时又来了一条用户输入，第二行仍可重新得到真。将自停放到整个表达式最外面会把新输入一起屏蔽，两种写法只差一对括号，行为却完全不同。",
+      "再将三个信号都清零。此时并没有一条直接把最终文本送出进程的指令。沿着 `!needs_follow_up` 继续，代码会把最新回答交给收尾流程，运行停止钩子，再看工作状态。检查日志时先标清求值层次，别把「进入结束检查」统计为「结束成功」。实际运行还要考虑压缩、取消和不同任务来源的特例，本实验固定这些外部条件。"
+    ],
+    "cases": [
+      [
+        "自停后收到新输入",
+        [926, "工具后续变成 false", "模型曾要求继续，自停压掉了这个信号。"],
+        [927, "队列令总条件为 true", "新问题仍然有效，假定没有恢复提示。"],
+        [
+          935,
+          "选择 MidTurn",
+          "这里选的是传给压缩逻辑的阶段，不能据此断言已经压缩。"
+        ]
+      ],
+      [
+        "没有待处理事项",
+        [927, "三个信号均为 false", "当前采样无需通常的后续动作。"],
+        [937, "选择 PostTurn", "假设其余流程允许进入停止检查。"],
+        [1062, "运行停止钩子", "此时钩子有机会影响后续行为。"],
+        [
+          1065,
+          "读取新的工作状态",
+          "是否完成要看钩子之后的状态，不能事先填好终态事件。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/core/src/session/turn.rs",
+    "start": 1059,
+    "code": "                if !needs_follow_up {\n                    last_agent_message.clone_from(&completion_hooks.last_assistant_message);\n                    let stop_outcome = completion_hooks\n                        .run_stop(&sess, &step_context, stop_hook_active)\n                        .await;\n                    let after_stop = work.after_stop_hook()?;\n                    if after_stop.is_finished() {\n                        return completion_hooks\n                            .finish(&sess, &step_context, stop_hook_active, work.take_answer())\n                            .await;\n                    }\n                    if after_stop.should_return(&stop_outcome) {\n                        return Ok(work.take_answer());\n                    }"
+  },
+  {
+    "title": "收到了 TurnComplete，还需要看 error 吗？",
+    "explain": [
+      "把用户端的成功条件写成一小张表。第一列标明事件属于哪一轮，第二列判断是被中止还是走到正常收尾分支，第三列记录附带的错误，最后一列放业务证据。假如用户要求真的改文件，即使前三列全都符合预期，也还需要文件差异和相应检查结果。反过来，用户在写完后按下中断，第四列可能已经有了真实修改。",
+      "比较两段代码使用的字段。中止路径保存原因，遇到用户中断还会运行对应钩子。另一条路径在造事件前读取任务结束时记录的错误，并把它与最后一条助手消息一起放进事件。一个只看最后文本的消费者，会漏掉中止与错误。一个只看事件名的消费者，会把带错误的收尾也报成成功。显示层应保留这些事实，是否允许继续部署再由验收逻辑单独判断。"
+    ],
+    "cases": [
+      [
+        "收尾时携带错误",
+        [
+          957,
+          "读到任务结束时记录的错误",
+          "假设本轮走到非中止分支，但 terminal_error 里有内容。"
+        ],
+        [960, "构造 TurnComplete", "事件名说明走到了这一段收尾逻辑。"],
+        [965, "error 仍有值", "界面需要展示错误，不能只显示最后一句助手消息。"]
+      ],
+      [
+        "用户手动中断",
+        [936, "存在 abort", "走向另一个分支。"],
+        [938, "运行中断钩子", "这里假设原因确实是 Interrupted。"],
+        [
+          942,
+          "构造 TurnAborted",
+          "带上原因、错误和时间，后续可按轮次核实已经发生的副作用。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/core/src/tasks/mod.rs",
+    "start": 936,
+    "code": "        let event = if let Some((reason, error)) = abort {\n            if reason == TurnAbortReason::Interrupted {\n                run_turn_interrupt_hooks(self, &turn_context, &turn_state).await;\n            }\n            self.emit_turn_abort_lifecycle(reason.clone(), turn_context.extension_data.as_ref())\n                .await;\n            EventMsg::TurnAborted(TurnAbortedEvent {\n                root_turn_id: Some(turn_context.root_turn_id()),\n                turn_id: Some(turn_context.sub_id.clone()),\n                client_turn_id: turn_context.client_turn_id.clone(),\n                reason,\n                error,\n                started_at,\n                completed_at,\n                duration_ms,\n            })\n        } else {"
+  },
+  {
+    "title": "两个请求共用一个轮次，客户端该更新哪张卡？",
+    "explain": [
+      "准备两张便签，分别写 R1 和 R2。第一张是「Hi」，第二张是「请用中文」。假设 R1 得到了 T1。R2 到达时，若 T1 仍可接收输入，路由可能把新要求交给 T1。若 T1 已经结束，新要求可能启动 T2。两次都要给请求方回信，因此响应条数不等于新建轮次的数量。",
+      "看 `match` 的最后一个布尔值。它回答的是有没有新启动工作。往下追会发现，带输入且确实启动的情形还会检查环境配置，决定是否发起记忆启动任务。再往下，两条路径都能进入请求与轮次的关联记录。客户端若用请求号作为对话卡片的唯一主键，就会把同一轮的两个入口渲染成两份进度。"
+    ],
+    "cases": [
+      [
+        "R2 新开 T2",
+        [881, "Started", "本次请求启动新轮次。"],
+        [885, "started = true", "解出轮次和根轮次，并记下新启动事实。"],
+        [917, "R2 → T2", "建立请求与轮次的联系。"],
+        [926, "InProgress", "返回的卡片仍处于执行中。"]
+      ],
+      [
+        "R2 追加到 T1",
+        [886, "Steered", "旧轮次接收了这条输入。"],
+        [890, "started = false", "这条路径不满足需要新启动的条件。"],
+        [917, "R2 → T1", "两个请求可以共同指向 T1。"],
+        [924, "项目尚未加载", "响应里的空列表无法证明先前没有任何消息。"]
+      ]
+    ],
+    "path": "codex-rs/app-server/src/request_processors/turn_processor.rs",
+    "start": 875,
+    "code": "        let (turn_id, root_turn_id, started) = match submission {\n            TurnInputSubmission::Accepted => {\n                return Err(internal_error(\n                    \"user input unexpectedly returned agent acceptance\".to_string(),\n                ));\n            }\n            TurnInputSubmission::Started {\n                turn_id,\n                root_turn_id,\n                ..\n            } => (turn_id, root_turn_id, true),\n            TurnInputSubmission::Steered {\n                turn_id,\n                root_turn_id,\n                ..\n            } => (turn_id, root_turn_id, false),"
+  },
+  {
+    "title": "恢复旧线程和派生新线程，会继承相同的一切吗？",
+    "explain": [
+      "拿一张表分开填基础指令与动态工具。基础指令是一项具有候选来源的文本，`or_else` 只在前面的候选缺失时才需要求值。动态工具是一组能力描述，代码先看调用者这次有没有提供工具，再检查历史的种类。两项都从历史中取过值，不代表它们共享同一套继承规则。",
+      "做一次单变量实验。保持父线程中保存的工具列表为 A、B，子线程请求先不传工具，然后显式传入 C。阅读代码时留意有没有合并两份列表的语句。若界面到了子线程仍展示 A、B、C，先检查是不是前端把旧目录拼接在新目录后面，再追实际请求。历史里能回忆起一个工具也不能让它重新获得执行权限。"
+    ],
+    "cases": [
+      [
+        "派生线程，未给工具",
+        [1153, "读取历史基础指令", "假定配置未显式覆盖，历史中有可用文本。"],
+        [1157, "新列表为空", "还要确认历史种类。"],
+        [1158, "命中 Forked", "这是从已有对话派生的新线程。"],
+        [
+          1160,
+          "取得 A、B",
+          "本例中父线程保存了这两项。取不到时才使用缺省列表。"
+        ]
+      ],
+      [
+        "派生线程，给了 C",
+        [1153, "同一份历史指令", "保持文本来源不变。"],
+        [1157, "新列表非空", "不满足沿用目录的条件。"],
+        [1162, "保留 C", "本段看不到把 A、B 并入 C 的逻辑。"]
+      ]
+    ],
+    "path": "codex-rs/core/src/session/mod.rs",
+    "start": 1156,
+    "code": "        // A fork records its initial catalog in the new thread's creation metadata.\n        let dynamic_tools = if dynamic_tools.is_empty()\n            && matches!(conversation_history, InitialHistory::Forked(_))\n        {\n            conversation_history.get_dynamic_tools().unwrap_or_default()\n        } else {\n            dynamic_tools\n        };"
+  },
+  {
+    "title": "选中一张 png 之后，为什么路径还留在输入框？",
+    "explain": [
+      "把输入框看成包含普通文本和附件的草稿。选中候选时先定位要替换的区间，同时持有展示路径与实际定位文件用的完整路径。相邻位置可能还有其他附件，修改区间前先处理边界。若在文本中简单搜索并删除第一次出现的文件名，用户在句首提到过同名文件时就会改错地方。",
+      "现在让同一个路径分别指向能读出尺寸和已经损坏的图片。通过后缀与文件存在性检查，只能说明接下来值得尝试读取尺寸。失败路径仍会插入路径文字，给用户保留这次选择。排查「模型看不见图片」时先核实草稿中有没有形成附件，再去查模型输入能力。两个阶段都有可能导致最后只剩一段文字。"
+    ],
+    "cases": [
+      [
+        "尺寸可读",
+        [2663, "确定替换区间", "处理与相邻元素的分隔，保留本次补全的位置。"],
+        [2665, "读取尺寸成功", "示例文件真实存在且能读出宽高。"],
+        [2669, "移除正在补全的文字", "被替换的是本次区间。"],
+        [2671, "附上图片", "进入附件路径，后续仍要构造模型输入。"]
+      ],
+      [
+        "图片文件损坏",
+        [2660, "完整路径相同", "保持词条和文件名不变。"],
+        [2664, "外层检查通过", "文件存在且路径像图片。"],
+        [2674, "读取尺寸失败", "图片内容不满足这次读取要求。"],
+        [2676, "插入路径文本", "这里没有调用 attach_image。"]
+      ]
+    ],
+    "path": "codex-rs/tui/src/bottom_pane/chat_composer.rs",
+    "start": 2656,
+    "code": "    fn insert_selected_file_path(\n        &mut self,\n        token_range: Range<usize>,\n        selected_path: &str,\n        full_path: PathBuf,\n    ) {\n        let started_edit = self.begin_direct_edit();\n        let token_range = self.separate_completion_from_adjacent_element(token_range);"
+  },
+  {
+    "title": "补丁执行失败时，界面可以把所有差异都删掉吗？",
+    "explain": [
+      "在写入第一个文件之前，程序已经掌握一份拟议变更。它可以用来预览路径、说明意图、启动进度显示，却不能证明一行字也改过。发出开始事件所用的 `changes` 来自请求。等到执行返回，才有机会知道具体发生了哪些变化。给界面设计状态时，最好分开保存目标差异和实际提交差异。",
+      "逐个看 `match` 两个分支右侧的二元组。左边说明此次尝试的总体结果，右边提供需要传给结束事件的差异信息。错误路径会向运行时查询已经提交的部分，未必为空。写一个失败测试时，让两份文件先通过预检，再模拟第二次实际写盘时空间耗尽。如果把第二个匹配条件直接写错，预检就可能提前拒绝，根本走不到这里。`apply-patch/src/lib.rs` 第 454–463 行解释了失败时为何还要把 `delta.exact` 标成假。除了检查返回错误，还要逐份读取文件，把实际内容同事件记录对照。这个分支保留了表达部分变化的能力，不能据此断言任何失败都一定改过文件。"
+    ],
+    "cases": [
+      [
+        "正常完成",
+        [723, "拟议修改 A 和 B", "这里只复制请求中的计划。"],
+        [737, "开始事件已发送", "仍没有执行结束的证据。"],
+        [746, "取出实际差异", "成功路径从输出里拿执行结果与 delta。"],
+        [749, "发送结束信息", "展示实际改动与返回信息。"]
+      ],
+      [
+        "运行时报错",
+        [723, "同一份提案", "仍然请求修改两处。"],
+        [742, "执行返回错误", "这里设置一个需要复查副作用的失败。"],
+        [
+          747,
+          "查询 committed_delta",
+          "从运行时保留的记录取已提交差异，可以为空。"
+        ],
+        [749, "结果和差异一起交付", "界面需同时表达失败与可能留下的修改。"]
+      ]
+    ],
+    "path": "codex-rs/core/src/tools/handlers/apply_patch.rs",
+    "start": 722,
+    "code": "    let emitter = ToolEmitter::ApplyPatch {\n        changes: Arc::clone(&request.changes),\n        auto_approved: matches!(\n            request.exec_approval_requirement,\n            ExecApprovalRequirement::Skip { .. }\n        ),\n        cwd: RegisteredPath::new(environment_id.clone(), request.action.cwd.clone()),\n    };\n    let event_ctx = ToolEventCtx::new(\n        tool_ctx.session.as_ref(),\n        tool_ctx.step_context.turn.as_ref(),\n        &tool_ctx.step_context.settings.model_info,\n        &tool_ctx.call_id,\n        tracker,\n    );\n    emitter.begin(event_ctx).await;"
+  },
+  {
+    "title": "自动审查没有返回，和明确返回中止相同吗？",
+    "explain": [
+      "先从请求处沿箭头追到返回处。若环境要求人工决定，代码等待用户。否则可以请求自动审查。自动审查返回空值时，控制流仍能走到人工提示。若返回一个明确的 `Abort`，它已经是一个有来源的决定。把外层的空值与内层的决定合成一个布尔值，会把两种用户体验截然不同的情况混起来。",
+      "接下来反方向读调用者。这里把例子换成网络审批。第 678 行的 `is_network_approval` 包住了第 692–700 行的特殊取消处理。文件审批不能直接套用这段逻辑，要继续看第 705 行的一般转换。这里既保留来源，又返回拒绝错误。排查「为什么没弹第二次」时，优先核对要求人工的条件、审查来源与取消原因。把每次取消都自动转成人工重试，可能让用户在同一操作上反复看到弹窗。"
+    ],
+    "cases": [
+      [
+        "自动审查无决定",
+        [717, "无需强制人工", "允许尝试另一种评审方式。"],
+        [719, "得到 None", "此处没有可用决定。"],
+        [727, "等待用户回答", "仍须由人工给出明确结果。"]
+      ],
+      [
+        "网络审批明确中止",
+        [719, "得到 Some(Abort)", "已经有一项审查决定。"],
+        [722, "补充中断原因", "保留取消的语义。"],
+        [724, "来源为 Guardian", "可以交给调用方区分来源。"],
+        [
+          694,
+          "进入对应拒绝分支",
+          "本例是网络审批中由 Guardian 返回的 Abort，调用方将结果转换为拒绝。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/core/src/tools/approvals.rs",
+    "start": 692,
+    "code": "                (ReviewDecision::Abort, ApprovalResolutionSource::Guardian) => {\n                    return ApprovalResult {\n                        result: Err(ToolError::Rejected(\n                            \"automatic approval review was cancelled\".to_string(),\n                        )),\n                        source,\n                        cancellation_reason,\n                    };\n                }\n                _ => {}\n            }\n        }\n        ApprovalResult {\n            result: resolution.into_tool_result(&ctx.review_context.model_info),\n            source,\n            cancellation_reason,\n        }\n    }"
+  },
+  {
+    "title": "提问以后用户关闭窗口，程序能接受默认选项吗？",
+    "explain": [
+      "构造一条问题「草稿保留还是覆盖？」。一旦界面有预选项，最容易出现的错误就是把初始界面状态当作用户的回答。先检查工具在哪个协作模式可用，再读阻塞位的来源。阻塞描述程序要不要等，不能替用户选择。一个合法的提问也不会给后续覆盖动作预先签发许可。",
+      "用返回类型判断下一步。收到 `Some` 后才有可序列化的回答。拿到空值时，`ok_or_else` 生成能反馈给模型的取消说明。再往后，已经拿到回答却无法序列化是另一个错误通道。调试时按问题编号检查请求送达、答案返回、答案编码三个事实。只记录弹窗出现次数，完全无法区别这几种故障。"
+    ],
+    "cases": [
+      [
+        "用户确认保留",
+        [79, "Plan 模式下阻塞", "假设模式可用，问题已经通过规范化。"],
+        [85, "发送带调用编号的问题", "等待用户作选择。"],
+        [93, "编码实际收到的回答", "这里已有可序列化的值。"],
+        [98, "形成工具输出", "答案将以文本工具结果送回。"]
+      ],
+      [
+        "用户直接关闭",
+        [79, "仍然需要等待", "阻塞不会自动产生一项回答。"],
+        [86, "等待结束但无答案", "本例模拟得到 None。"],
+        [88, "返回可解释的取消", "模型收到提问被取消的信息，没有得到默认批准。"]
+      ]
+    ],
+    "path": "codex-rs/core/src/tools/handlers/request_user_input.rs",
+    "start": 82,
+    "code": "        // Retain answers even while an older checkpoint needs compatibility review.\n        let verify = turn.config.features.enabled(Feature::GuardianApproval);\n        let response = session\n            .prompt_user(turn.as_ref(), call_id.into(), args, verify)\n            .await\n            .ok_or_else(|| {\n                FunctionCallError::RespondToModel(format!(\n                    \"{REQUEST_USER_INPUT_TOOL_NAME} was cancelled before receiving a response\"\n                ))\n            })?;\n\n        let content = serde_json::to_string(&response).map_err(|err| {\n            FunctionCallError::Fatal(format!(\n                \"failed to serialize {REQUEST_USER_INPUT_TOOL_NAME} response: {err}\"\n            ))\n        })?;\n        Ok(boxed_tool_output(FunctionToolOutput::from_text(\n            content,\n            /*success*/ Some(true),"
+  },
+  {
+    "title": "面板还剩零个 token，为什么硬触发条件却是假？",
+    "explain": [
+      "固定一套教学数字。范围上限 80，缓冲 10，完整窗口有效上限 120。当前范围消耗 82，完整历史消耗 102。用范围上限算，基础余量已为零。用完整窗口算，还留 18。面板展示两项可用余量中更紧的一项，所以它可以已经显示零。这里用小数字便于手算，真实设置还可能没有提供某一项上限。",
+      "强制条件有自己的算法。把缓冲加到范围上限得到 90。82 还没有到 90，102 也没到 120。现在只把范围外的前缀增加 18 个单位，完整窗口先到 120，即使范围消耗仍为 82 也会触发。不要再把这个标志直接当作已压缩的证明，下方还有轮末阈值与当前输入能否压缩等条件。查记录时应寻找真正安装的新历史。"
+    ],
+    "cases": [
+      [
+        "范围 82，总量 102",
+        [154, "基础余量 0", "较紧的是未加缓冲的范围预算。"],
+        [162, "实际比较线为 90", "假设配置给出 10 个单位缓冲。"],
+        [166, "102 小于 120", "没有碰到完整窗口上限。"],
+        [
+          169,
+          "强制条件为假",
+          "两个条件都没有命中，不能由面板零余量推断已经压缩。"
+        ]
+      ],
+      [
+        "范围 82，总量 120",
+        [154, "基础余量仍是 0", "只看面板和上次没有区别。"],
+        [162, "范围上限仍是 90", "本次保持范围预算不动。"],
+        [166, "120 大于等于 120", "完整窗口已到边界。"],
+        [169, "强制条件为真", "逻辑或允许完整窗口独立触发。"]
+      ]
+    ],
+    "path": "codex-rs/core/src/session/context_window.rs",
+    "start": 142,
+    "code": "    // The model's full context window is a hard cap, independent of the auto-compaction scope.\n    let full_context_window_limit = model_info.resolved_context_window().map(|context_window| {\n        context_window.saturating_mul(model_info.effective_context_window_percent) / 100\n    });\n\n    // Report remaining tokens against the base (unbuffered) window, capped by the full context.\n    let base_window_tokens_remaining = [\n        tokens_remaining(auto_compact_scope_limit, auto_compact_scope_tokens),\n        tokens_remaining(full_context_window_limit, active_context_tokens),\n    ]\n    .into_iter()\n    .flatten()\n    .min();"
+  },
+  {
+    "title": "能正常聊天，后台记忆就一定工作吗？",
+    "explain": [
+      "先找这段逻辑从哪里分出去。`tokio::spawn` 把后台工作交给运行时，主任务与这次后台任务有各自的进度。主界面已经收到模型的答复，并不能证明负责整理记忆的任务跑到了第二阶段。若你只给用户看到的对话打点，就会把后台跳过当成模型没有记性。",
+      "沿最早可能退出的位置向下走。状态库不可用、目录准备失败、额度检查未通过，都能使后面的两个调用不发生。若前置条件都满足，两处 `await` 表达的只是此任务内先等第一阶段再进入第二阶段。第一阶段仍可能没有任何符合条件的材料。要验证记忆真的生效，需要另开会话核对读入路径，并检查旧信息是否被更准确的新证据替代。"
+    ],
+    "cases": [
+      [
+        "启动条件齐备",
+        [67, "后台任务开始", "前台响应与后台任务独立推进。"],
+        [75, "准备目录成功", "假定状态库与其他前置检查均可用。"],
+        [97, "等待第一阶段", "进入候选材料的处理过程。"],
+        [99, "调用第二阶段", "到达这里不能证明生成了有价值的新记忆。"]
+      ],
+      [
+        "状态库不可用",
+        [67, "同样启动了任务", "有调度记录不等于完整执行。"],
+        [68, "没有可用存储", "先失败的是状态库检查。"],
+        [70, "提前返回", "后面的阶段都没机会运行。先检查存储，再检查抽取内容。"]
+      ]
+    ],
+    "path": "codex-rs/memories/write/src/start.rs",
+    "start": 67,
+    "code": "        tokio::spawn(async move {\n            if context.memory_store().await.is_none() {\n                warn!(\"state db unavailable for memories startup pipeline; skipping\");\n                return;\n            }\n            let root = config\n                .codex_home\n                .join(config.memories.version.directory_name());\n            if let Err(err) = ensure_layout(&root).await {\n                warn!(\"failed preparing memories root: {err}\");\n                return;\n            }"
+  },
+  {
+    "title": "看见一条技能警告，怎么判断正文有没有加载？",
+    "explain": [
+      "使用两份同名的教学材料。第一次让属于插件的技能说明过长，第二次让读取器根本打不开文件。两次都可能产生警告。要从结果还原发生了什么，需要同时看警告、注入清单和送进提示的片段。只拿一个 `warnings.length` 当成失败数，第一项就会误判。",
+      "留意截断的条件。这里先识别是不是相应的插件技能，再决定是否按主提示预算裁剪。不能把这条路径推成每一个技能都受同一规则处理。实际编写教学技能时，把适用条件和最容易出错的约束放到前面，细节再指向可按需读取的资源。为测试准备一条只出现在文末的标记，查看进入请求的片段是否仍含它，比问模型「你看完了吗」更可靠。"
+    ],
+    "cases": [
+      [
+        "读取成功但过长",
+        [82, "读到正文", "实验限定为触发主提示截断的插件技能。"],
+        [90, "追加截断警告", "有警告仍会继续处理。"],
+        [95, "插入裁剪后的片段", "片段可用，尾部可能已不在其中。"],
+        [101, "加入 injected", "清单记录确实注入的技能。"]
+      ],
+      [
+        "读取文件失败",
+        [82, "读取器返回错误", "选中的仍是同一个技能。"],
+        [103, "进入错误分支", "没有可加入的正文。"],
+        [
+          104,
+          "只增加读取警告",
+          "对这次加载而言，成功清单和正文片段都没有增加。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/ext/skills/src/host_prompt.rs",
+    "start": 81,
+    "code": "        for skill in selected_skills {\n            match self.read_skill_text(skill, accessors).await {\n                Ok(contents) => {\n                    let (contents, truncated) = if self.outcome().is_agent_plugin_skill(skill) {\n                        truncate_main_prompt_contents(&contents)\n                    } else {\n                        (contents, false)\n                    };\n                    if truncated {\n                        prompts.warnings.push(format!(\n                            \"Skill `{}` exceeded the main prompt context limit and was truncated.\",\n                            skill.name\n                        ));\n                    }"
+  },
+  {
+    "title": "同一台服务列出的两个工具为什么只剩一个？",
+    "explain": [
+      "画出四个集合，分别是服务声明、过滤后留下、为当前环境整理、模型这次实际收到的工具。让服务声明查笔记与写摘要，过滤规则只留下查笔记。比较工具数量时，应该拿相邻两个集合找首次分歧。如果从原始服务列表直接跳到最后一层，会很容易把主动过滤误诊为握手失败。",
+      "然后用同名工具切换来源。补上服务器身份、执行环境说明和并行标记以后，模型侧描述才有机会区分两个同名能力。随后还要判断是哪一类服务器，再交给相应整理函数。来源信息描述工具将在哪里工作，不会自动授权它访问那个环境的任何文件。排查时分别记下名称、来源、可见范围和实际调用结果。"
+    ],
+    "cases": [
+      [
+        "普通 MCP 服务",
+        [364, "两项过滤成一项", "固定示例过滤规则只保留读笔记。"],
+        [367, "写入所属服务", "重新附上当前服务的键。"],
+        [376, "带上并发能力", "这个字段来自服务元数据。"],
+        [388, "普通服务整理", "后面仍要确定模型最终看到的工具表。"]
+      ],
+      [
+        "Codex Apps 服务",
+        [364, "同一份过滤结果", "保持规则与工具数量相同。"],
+        [377, "保留来源信息", "存在来源时将其转换为字符串。"],
+        [385, "服务类别不同", "本次标记为 Codex Apps 服务。"],
+        [
+          386,
+          "进入专门的整理函数",
+          "这足以解释处理路径的分岔，不能单凭函数名断言最后一定多了几个工具。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/codex-mcp/src/connection_manager.rs",
+    "start": 377,
+    "code": "                tool.server_origin = self\n                    .metadata\n                    .origin\n                    .as_ref()\n                    .map(|origin| origin.as_str().to_string());\n                tool\n            })\n            .collect();\n        if self.connection.client.is_codex_apps_mcp_server {\n            prepare_codex_apps_tools_for_model(tools, tool_plugin_context)\n        } else {\n            prepare_regular_mcp_tools_for_model(tools, tool_plugin_context)\n        }"
+  },
+  {
+    "title": "看不到最后一行测试输出，怎样分辨还在跑和被截断？",
+    "explain": [
+      "做两次实验。一次命令还没结束，回执里有活跃句柄。另一次已经拿到退出码，但正文太长。即使两次可见文本刚好都是「第一组通过」，下一步也不同。前者需要继续取得同一个进程的状态，后者应当缩小输出范围，或查看已保存的测试报告。盲目再启动一遍会把两个进程的证据混起来。",
+      "第二段从完整回执的字节预算里先扣掉头部和换行。假设可用 200 字节，头部占 60 字节，那么正文最多使用 139 字节。截断标识、警告等也可能消耗空间，源码会检查生成后的实际长度，并在超出时继续缩减。这里的字符串长度用 UTF-8 字节计算，不能直接用中文字符数比较。把状态留在头部，能让长输出下的进程跟踪仍有依据。"
+    ],
+    "cases": [
+      [
+        "命令仍在运行",
+        [644, "没有退出码", "本例只返回了部分输出。"],
+        [649, "保留会话编号 P1", "后面可以继续等待这项工作。"],
+        [664, "给正文分配剩余预算", "即使截短正文，句柄仍属于头部。"]
+      ],
+      [
+        "命令已退出且正文超长",
+        [645, "已知退出码 1", "运行结束，但任务未通过。"],
+        [664, "正文预算 139 字节", "教学数字为 200 减 60 再减换行 1。"],
+        [671, "检查渲染后的长度", "假设仍有 150 字节且策略允许继续收紧。"],
+        [
+          672,
+          "还超出 11 字节",
+          "下一步收紧截断策略，不能拿缺掉的尾行推断进程仍在运行。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/core/src/tools/context.rs",
+    "start": 660,
+    "code": "    fn response_text(&self) -> String {\n        let header = self.response_header();\n        let output_budget = with_serialization_allowance(self.truncation_policy)\n            .byte_budget()\n            .saturating_sub(header.len().saturating_add(/*rhs*/ 1));\n        let mut policy = self.model_output_policy();\n        let mut output = self.truncated_output_with_policy(policy);\n\n        // History applies this same serialization budget to the complete response.\n        // Reserve room for metadata, warning headers, and the truncation marker so\n        // it does not truncate an already-truncated output a second time.\n        while output.len() > output_budget && policy.byte_budget() > 0 {\n            let excess_bytes = output.len() - output_budget;\n            policy = match policy {\n                TruncationPolicy::Bytes(bytes) => {\n                    TruncationPolicy::Bytes(bytes.saturating_sub(excess_bytes))"
+  },
+  {
+    "title": "先拿到甲的报告，乙恰好也完成了，能一起带回来吗？",
+    "explain": [
+      "用一条横轴推演 V1 等待处理器。假设开始时没有终态，甲乙分别在第四秒和第十秒完成。等待十六秒只表示一个截止时间，不表示一定耗满。甲先有可交付的结果，第一轮循环即可退出。接下来并没有给乙重新开一个十六秒的超时，而是立刻探测还有没有现成的返回值。",
+      "把乙的结束时间提前，让两份报告在第二次探测时都已就绪。此时同一批可能拿到两个结果，但并不保证同一毫秒结束的两项必然都被收到，关键是探测那一刻能否立即取出。若一份报告还在路上，父任务要按目标编号检查缺口，必要时只继续等待尚未拿到的项。`timed_out` 为假无法代替这个集合检查。"
+    ],
+    "cases": [
+      [
+        "乙尚未完成",
+        [181, "创建等待集合", "初始无终态，订阅两位子代理。"],
+        [190, "先收到甲", "把第一份可用结果放入列表。"],
+        [204, "立即探测没有更多结果", "不会为乙重新等待完整期限。"],
+        [211, "timed_out 为假", "已经收到甲，但仍缺乙。"]
+      ],
+      [
+        "探测时乙也已就绪",
+        [188, "等到第一份结果", "同样假设开始时都未完成。"],
+        [191, "退出首次等待", "列表里已经有甲。"],
+        [201, "顺手收取乙", "这一刻乙可以被立即取走。"],
+        [
+          211,
+          "timed_out 也为假",
+          "和上一组的布尔值相同，实际覆盖的目标却不同。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/core/src/tools/handlers/multi_agents/wait.rs",
+    "start": 198,
+    "code": "            if !results.is_empty() {\n                loop {\n                    match futures.next().now_or_never() {\n                        Some(Some(Ok(Some(result)))) => results.push(result),\n                        Some(Some(Ok(None))) => continue,\n                        Some(Some(Err(err))) => return Err(err),\n                        Some(None) | None => break,\n                    }\n                }\n            }\n            results\n        };\n\n        let timed_out = statuses.is_empty();"
+  },
+  {
+    "title": "只有一个终态，为什么还要原子操作？",
+    "explain": [
+      "试着把原子交换改画成两行，第一行读旧值，第二行把它清零。完成回调和取消回调可以先后读到真，然后分别清零，各自都认为自己应该写一条记录。即使最终变量是 false，诊断图里也已经多了一条终结边。这个错误用只检查最终标志值的测试是抓不到的。",
+      "再去找标志最早何时为真。开始事件记录成功后才设置等待状态，所以这段逻辑同时还保护了另一个条件，不能为一个没能写出开始行的尝试补一条孤立终态。用这个例子区分两种验收，最多产生一条终态，与每一次尝试都必有一条终态。进程中断仍会让后者落空。"
+    ],
+    "cases": [
+      [
+        "先完成，后取消",
+        [249, "开始行写入成功", "将等待终态的位置设为真。"],
+        [353, "第一次交换取到 true", "清零与取旧值作为一次操作发生。"],
+        [354, "第一次取得记录资格", "返回对该尝试的引用。"],
+        [353, "第二次交换取到 false", "后来者不会再取得资格。"]
+      ],
+      [
+        "开始行未写入",
+        [249, "开始记录失败", "标志保持为假。"],
+        [353, "交换的旧值为 false", "此例假设仍有结束路径尝试取用。"],
+        [354, "返回 None", "这里不能凭空创造一条终态。"]
+      ]
+    ],
+    "path": "codex-rs/rollout-trace/src/inference.rs",
+    "start": 246,
+    "code": "        // A transport encoding error produces no outgoing request or start row.\n        attempt\n            .awaiting_terminal\n            .store(start.is_ok(), Ordering::Release);"
+  },
+  {
+    "title": "连续两次回退，中间还插入了一条新消息，应该剩下什么？",
+    "explain": [
+      "把日志正向写成 A、B、回退一轮、C、再回退一轮。用户的直觉是先删 B，后来删 C，最后保留 A。现在把两次回退合并到最开头再对原始事件计数，你就失去了每条标记出现时哪些轮次实际已经存在的信息。恢复需要在事件流的正确位置遇到每个标记。",
+      "从尾部开始，遇到最后一次回退，余额变一。跨过 C 时扣成零。随后又读到较早的回退，重新加一，跨过 B 后归零。若 C 附近夹了仅提供上下文的片段，跳过它不会消耗真实用户轮次。代码还用了饱和加法，防止累加过大绕回小数。这个防护解决的是计数范围，不能验证外部文件是否回到了旧版本。"
+    ],
+    "cases": [
+      [
+        "C 是用户轮次",
+        [376, "余额变一", "倒序先读到第二个回退标记。"],
+        [140, "C 消耗一个名额", "余额变成零。"],
+        [376, "较早的回退又加一", "接下来对应的是 B。"],
+        [140, "B 被跳过", "A 可以贡献恢复内容。"]
+      ],
+      [
+        "C 只是上下文片段",
+        [376, "余额变一", "最后一个回退要求跳过一轮。"],
+        [142, "C 不消耗额度", "片段被丢弃，但没有有效用户输入。"],
+        [377, "余额累加至二", "读到早期标记时仍有一次额度。"],
+        [140, "B 和 A 分别消耗额度", "两次真正的用户轮次都被跳过。"]
+      ]
+    ],
+    "path": "codex-rs/core/src/session/rollout_reconstruction.rs",
+    "start": 372,
+    "code": "                RolloutItem::EventMsg {\n                    event: EventMsg::ThreadRolledBack(rollback),\n                    ..\n                } => {\n                    pending_rollback_turns = pending_rollback_turns\n                        .saturating_add(usize::try_from(rollback.num_turns).unwrap_or(usize::MAX));\n                }"
+  },
+  {
+    "title": "内容被截短，会不会连身份也一起改变？",
+    "explain": [
+      "拿同一段长文本分别放进两种片段，把角色、内容类别与正文长度记在三个框里。前两项依赖枚举变体，最后一项在构造正文时才套用字节策略。准备约 12000 字节的文本，开头写一条偏好，把「仅在三月适用」放在第 6000 字节附近。沿 `truncate_text` 找到 `utils/string/src/truncate.rs` 的 `truncate_middle_chars`。这里从两端保留内容并裁掉中部，恰好容易失去这条补充信息。即使角色没有变化，限定条件一旦没有出现在可见文本里，也会让结论失真。",
+      "构造回归样例时，让例外条件与主体绑定在同一条短记录中，在头尾分别加可识别的标记。核对最终发出的内容保留了哪些字段，不要用「总数没超过 8900 个汉字」来验收。这里的预算是字节，这条路径会在保留的片段之间另加截断提示，最后的总字节数可以超过保留预算。角色约束、适用时间和内容完整性分别需要自己的测试。"
+    ],
+    "cases": [
+      [
+        "读取说明",
+        [24, "developer", "片段为读取规则。"],
+        [31, "memories.instructions", "保持读取说明的分类。"],
+        [45, "按字节策略处理正文", "内容依然受长度限制。"]
+      ],
+      [
+        "抽取证据",
+        [25, "user", "改为来自历史的证据。"],
+        [32, "memories.extraction_evidence", "它有独立分类。"],
+        [45, "同样按字节策略处理", "采用同一预算没有抹掉上面的角色区别。"]
+      ]
+    ],
+    "path": "codex-rs/core/src/context/memory.rs",
+    "start": 40,
+    "code": "    fn type_markers() -> (&'static str, &'static str) {\n        (\"\", \"\")\n    }\n    fn body(&self) -> ContentItem {\n        let (Self::ReadInstructions(text) | Self::ExtractionEvidence(text)) = self;\n        input_text(truncate_text(text, TruncationPolicy::Bytes(8_900)))\n    }"
+  },
+  {
+    "title": "没有返回标签页，表示窗口全关了吗？",
+    "explain": [
+      "做一次界面重放。第一帧明确列出两个标签页。第二帧可能根本没有携带 `openTabs` 字段，也可能携带了一个空数组。如果反序列化前就把缺失字段统一替换成空数组，消费方会把「本次没有新的观察」误当成「确实看见零个标签页」。反过来，把空数组视为没信息，也会让一个已经结束的会话持续显示旧页面。",
+      "检查第 251 行用的是按字段取值，后面才尝试把拿到的内容整体解释成一个列表。字段缺失、合法的空列表和格式错误三者有不同含义。还要逐个检查 URL。这里展示的只是工具结果如何变成界面记录。即使窗口列表完全正确，目标页面中的保存操作仍要通过业务状态验收。"
+    ],
+    "cases": [
+      [
+        "字段缺失",
+        [234, "浏览器身份匹配", "假定来源、历史与后端都符合要求且没有交接。"],
+        [248, "读入历史", "成功抽取浏览器历史。"],
+        [
+          251,
+          "没有 openTabs 字段",
+          "本段没有产生新的标签页列表，不能说已观察到零页。"
+        ]
+      ],
+      [
+        "明确返回空数组",
+        [251, "字段存在", "本次值为合法的空数组。"],
+        [252, "解析成空列表", "列表中没有需要逐一校验的网址。"],
+        [
+          258,
+          "写入 Some(空列表)",
+          "收到明确的零页面观察，这可以结束对旧标签页的展示。"
+        ]
+      ]
+    ],
+    "path": "codex-rs/app-server-protocol/src/turn_metadata_extractors/tool_cards.rs",
+    "start": 247,
+    "code": "                surface.browser_id = Some(id.to_owned());\n                surface.history = Some(BrowserHistory::deserialize(history).ok()?);\n            }\n            // A reported empty tab list closes the session's earlier observations.\n            if let Some(tabs) = source.get(\"openTabs\") {\n                let tabs = Vec::<BrowserTab>::deserialize(tabs).ok()?;\n                for tab in &tabs {\n                    for url in tab.url.iter().chain(&tab.favicon_url) {\n                        super::mcp::web_url(url)?;\n                    }\n                }\n                surface.open_tabs = Some(tabs);\n            }"
+  }
+]

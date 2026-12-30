@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#ecfaf3" />
+    <title>Codex Harness · 交互课程</title>
+    <link rel="stylesheet" href="shared/learn.css" />
+    <link rel="stylesheet" href="shared/labs.css" />
+    <link rel="stylesheet" href="shared/reader.css" />
+    <link rel="stylesheet" href="shared/activities.css" />
+    <link rel="stylesheet" href="shared/catalog.css" />
+    <link rel="stylesheet" href="shared/workbench.css" />
+  </head>
+  <body>
+    <header id="top">
+      <div class="wrap bar">
+        <a href="#1" class="brand" aria-label="Codex Harness 首页">
+          <svg
+            width="32"
+            height="34"
+            viewBox="0 0 32 34"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path d="M16 1 31 9 16 17 1 9Z" fill="#15b381" />
+            <path d="m1 13 15 8 15-8v6l-15 8-15-8Z" fill="#08785c" />
+            <path d="m1 22 15 8 15-8v4l-15 8-15-8Z" fill="#103b32" /></svg
+          >Codex Harness</a
+        >
+        <nav id="tabs" aria-label="课程阶段">
+          <a href="#1">核心原理</a><a href="#7">源码走读</a
+          ><a href="#8">动手实战</a>
+        </nav>
+        <div class="tools">
+          <button id="notes" title="查看 Markdown 讲义"></button
+          ><button id="menu" aria-haspopup="dialog"></button>
+        </div>
+      </div>
+      <div id="scroll"></div>
+    </header>
+    <main id="main"></main>
+    <dialog id="dialog" aria-label="课程目录">
+      <div class="dialog-head">
+        <strong></strong><button title="关闭" aria-label="关闭"></button>
+      </div>
+      <div class="dialog-body"></div>
+    </dialog>
+    <div id="toast" role="status"></div>
+    <noscript
+      >请启用 JavaScript 播放动画。也可阅读各课目录内的 README.md。</noscript
+    >
+    <script>
+      window.lessons = [];
+    </script>
+    <script src="01-harness/lesson.js"></script>
+    <script src="02-loop/lesson.js"></script>
+    <script src="03-context/lesson.js"></script>
+    <script src="04-tools/lesson.js"></script>
+    <script src="05-permissions/lesson.js"></script>
+    <script src="06-recovery/lesson.js"></script>
+    <script src="07-source/source.js"></script>
+    <script src="07-source/cases.js"></script>
+    <script src="07-source/boundaries.js"></script>
+    <script src="08-mini-harness/demo.js"></script>
+    <script src="shared/files.js"></script>
+    <script src="shared/labs.js"></script>
+    <script src="01-harness/labs.js"></script>
+    <script src="02-loop/labs.js"></script>
+    <script src="03-context/labs.js"></script>
+    <script src="04-tools/labs.js"></script>
+    <script src="05-permissions/labs.js"></script>
+    <script src="06-recovery/labs.js"></script>
+    <script src="shared/timeline.js"></script>
+    <script src="shared/scenes.js"></script>
+    <script src="shared/playback.js"></script>
+    <script src="shared/workbench.js"></script>
+    <script src="shared/workshop.js"></script>
+    <script src="shared/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "name": "mini-agent-harness",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.2"
+  },
+  "scripts": {
+    "start": "node 06-agent.ts",
+    "release": "node 23-release.ts",
+    "test": "node --test harness.test.ts runtime.test.ts extensions.test.ts release.test.ts"
+  }
+}
